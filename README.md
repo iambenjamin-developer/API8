@@ -17,5 +17,5 @@ BenjAPI/
 │   ├── IIdentityService.cs           ✅ NUEVO - Interfaz
 │   └── IdentityService.cs            ✅ NUEVO - Implementación
 ├── appsettings.json                  ✅ MODIFICADO - Con ConnectionString
-├── BenjAPI.csproj                    ✅ MODIFICADO - Con paquetes NuGet
+├── API8.csproj                    ✅ MODIFICADO - Con paquetes NuGet
 └── Program.cs                        ✅ MODIFICADO - Con Identity configurado
