@@ -1,9 +1,6 @@
 ﻿using API8.DTOs;
 using API8.Models;
 using API8.Services;
-using BenjAPI.DTOs;
-using BenjAPI.Models;
-using BenjAPI.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
