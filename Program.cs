@@ -1,4 +1,5 @@
-﻿using API8.Data;
+﻿using API8.Constants;
+using API8.Data;
 using API8.Models;
 using API8.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -12,7 +13,7 @@ namespace API8
 {
     public class Program
     {
-        public static void Main(string[] args)
+        public static async Task Main(string[] args)
         {
             var builder = WebApplication.CreateBuilder(args);
 
@@ -29,19 +30,23 @@ namespace API8
             // 2. Configurar Identity
             builder.Services.AddIdentity<ApplicationUser, IdentityRole>(options =>
             {
-                // Configuración de contraseñas
+                // Contraseñas
                 options.Password.RequireDigit = true;
                 options.Password.RequireLowercase = true;
                 options.Password.RequireUppercase = true;
                 options.Password.RequireNonAlphanumeric = false;
                 options.Password.RequiredLength = 6;
 
-                // Configuración de usuario
+                // Usuario
                 options.User.RequireUniqueEmail = true;
 
-                // Configuración de inicio de sesión
-                options.SignIn.RequireConfirmedEmail = false;
-                options.SignIn.RequireConfirmedAccount = false;
+                // Email
+                options.SignIn.RequireConfirmedEmail = false; // Cambiar a true si quieres forzar confirmación
+
+                // Lockout
+                options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(5);
+                options.Lockout.MaxFailedAccessAttempts = 5;
+                options.Lockout.AllowedForNewUsers = true;
             })
             .AddEntityFrameworkStores<ApplicationDbContext>()
             .AddDefaultTokenProviders();
@@ -67,14 +72,15 @@ namespace API8
             });
             */
 
-            // 3. 👇 NUEVO: Configurar JWT Settings
-            builder.Services.Configure<JwtSettings>(
-                builder.Configuration.GetSection("JwtSettings"));
+            // 3. Configurar opciones
+            builder.Services.Configure<JwtSettings>(builder.Configuration.GetSection("JwtSettings"));
+            builder.Services.Configure<EmailSettings>(builder.Configuration.GetSection("EmailSettings"));
+            builder.Services.Configure<AppSettings>(builder.Configuration.GetSection("AppSettings"));
 
             var jwtSettings = builder.Configuration.GetSection("JwtSettings").Get<JwtSettings>()
                 ?? throw new InvalidOperationException("JWT Settings not configured.");
 
-            // 4. 👇 NUEVO: Configurar autenticación JWT
+            // 4. Configurar autenticación JWT
             builder.Services.AddAuthentication(options =>
             {
                 options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
@@ -96,8 +102,10 @@ namespace API8
                     IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings.SecretKey)),
                     ClockSkew = TimeSpan.Zero // Eliminar el tiempo de gracia por defecto de 5 minutos
                 };
+            });
 
-                // 👇 Eventos para debugging (opcional)
+            /*
+                      // 👇 Eventos para debugging (opcional)
                 options.Events = new JwtBearerEvents
                 {
                     OnAuthenticationFailed = context =>
@@ -114,17 +122,31 @@ namespace API8
                     }
                 };
             });
+             */
 
-            // 4. Registrar servicios personalizados
+            // 5. Configurar autorización con políticas
+            builder.Services.AddAuthorization(options =>
+            {
+                options.AddPolicy("CanViewReports", policy =>
+                    policy.RequireClaim(AppClaims.CanViewReports, "true"));
+
+                options.AddPolicy("CanEditUsers", policy =>
+                    policy.RequireClaim(AppClaims.CanEditUsers, "true"));
+
+                options.AddPolicy("AdminOrManager", policy =>
+                    policy.RequireRole(AppRoles.Administrator, AppRoles.Manager));
+            });
+
+            // 6. Registrar servicios personalizados
             builder.Services.AddScoped<IIdentityService, IdentityService>();
             builder.Services.AddScoped<IJwtTokenService, JwtTokenService>();
             builder.Services.AddScoped<IEmailService, EmailService>();
 
-            // 5. Agregar Controllers
+            // 7. Controllers
             builder.Services.AddControllers();
 
             // Learn more about configuring Swagger/OpenAPI at https://aka.ms/aspnetcore/swashbuckle
-            // 6. Configurar Swagger/OpenAPI con soporte para JWT
+            // 8. Configurar Swagger/OpenAPI con soporte para JWT
             builder.Services.AddEndpointsApiExplorer();
             builder.Services.AddSwaggerGen(c =>
             {
@@ -132,10 +154,10 @@ namespace API8
                 {
                     Title = "BenjAPI",
                     Version = "v1",
-                    Description = "API con autenticación JWT y ASP.NET Core Identity"
+                    Description = "API con JWT, Identity, Roles, Claims, Email Confirmation y Password Reset"
                 });
 
-                // 👇 NUEVO: Configurar seguridad JWT en Swagger
+                // Configurar seguridad JWT en Swagger
                 c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
                 {
                     Name = "Authorization",
@@ -143,7 +165,7 @@ namespace API8
                     Scheme = "Bearer",
                     BearerFormat = "JWT",
                     In = ParameterLocation.Header,
-                    Description = "Ingrese 'Bearer' seguido de un espacio y el token JWT.\n\nEjemplo: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                    Description = "Ingrese 'Bearer' seguido del token JWT"
                 });
 
                 c.AddSecurityRequirement(new OpenApiSecurityRequirement
@@ -170,7 +192,7 @@ namespace API8
                 }
             });
 
-            // 7. Configurar CORS (opcional, para frontend)
+            // 9. Configurar CORS (opcional, para frontend)
             builder.Services.AddCors(options =>
             {
                 options.AddPolicy("AllowAll", policy =>
@@ -206,16 +228,56 @@ namespace API8
             // 5. Mapear Controllers
             app.MapControllers();
 
-            // 6. Inicializar base de datos
+            // ====== INICIALIZAR BASE DE DATOS Y ROLES ======
             using (var scope = app.Services.CreateScope())
             {
                 var services = scope.ServiceProvider;
                 try
                 {
                     var context = services.GetRequiredService<ApplicationDbContext>();
-                    //(opcional, crea BD automáticamente)
-                    // context.Database.EnsureCreated(); // ⚠️ Solo para desarrollo, usar Migrations en producción
-                    context.Database.Migrate(); // Usar Migrate en lugar de EnsureCreated
+                    await context.Database.MigrateAsync();
+
+                    var roleManager = services.GetRequiredService<RoleManager<IdentityRole>>();
+                    var userManager = services.GetRequiredService<UserManager<ApplicationUser>>();
+
+                    // Crear roles si no existen
+                    foreach (var role in AppRoles.AllRoles)
+                    {
+                        if (!await roleManager.RoleExistsAsync(role))
+                        {
+                            await roleManager.CreateAsync(new IdentityRole(role));
+                            app.Logger.LogInformation("Rol {Role} creado", role);
+                        }
+                    }
+
+                    // Crear usuario administrador por defecto
+                    const string adminEmail = "admin@benjapi.com";
+                    var adminUser = await userManager.FindByEmailAsync(adminEmail);
+
+                    if (adminUser == null)
+                    {
+                        adminUser = new ApplicationUser
+                        {
+                            UserName = "admin",
+                            Email = adminEmail,
+                            FirstName = "Admin",
+                            LastName = "BenjAPI",
+                            EmailConfirmed = true,
+                            IsActive = true
+                        };
+
+                        var result = await userManager.CreateAsync(adminUser, "Admin123!");
+
+                        if (result.Succeeded)
+                        {
+                            await userManager.AddToRoleAsync(adminUser, AppRoles.Administrator);
+                            await userManager.AddClaimAsync(adminUser, new System.Security.Claims.Claim(AppClaims.CanEditUsers, "true"));
+                            await userManager.AddClaimAsync(adminUser, new System.Security.Claims.Claim(AppClaims.CanViewReports, "true"));
+                            await userManager.AddClaimAsync(adminUser, new System.Security.Claims.Claim(AppClaims.CanManageRoles, "true"));
+
+                            app.Logger.LogInformation("Usuario administrador creado: {Email}", adminEmail);
+                        }
+                    }
 
                     app.Logger.LogInformation("Base de datos benjaDB inicializada correctamente");
                 }
@@ -225,7 +287,7 @@ namespace API8
                 }
             }
 
-            app.Run();
+            await app.RunAsync();
         }
     }
 }
