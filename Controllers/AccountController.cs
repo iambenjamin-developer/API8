@@ -4,6 +4,7 @@ using API8.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 using System.Security.Claims;
 
 namespace API8.Controllers;
@@ -13,30 +14,31 @@ namespace API8.Controllers;
 public class AccountController : ControllerBase
 {
     private readonly UserManager<ApplicationUser> _userManager;
-    private readonly SignInManager<ApplicationUser> _signInManager;
     private readonly IIdentityService _identityService;
+    private readonly IJwtTokenService _jwtTokenService;
+    private readonly JwtSettings _jwtSettings;
     private readonly ILogger<AccountController> _logger;
 
     public AccountController(
         UserManager<ApplicationUser> userManager,
-        SignInManager<ApplicationUser> signInManager,
         IIdentityService identityService,
+        IJwtTokenService jwtTokenService,
+        IOptions<JwtSettings> jwtSettings,
         ILogger<AccountController> logger)
     {
         _userManager = userManager;
-        _signInManager = signInManager;
         _identityService = identityService;
+        _jwtTokenService = jwtTokenService;
+        _jwtSettings = jwtSettings.Value;
         _logger = logger;
     }
 
     /// <summary>
     /// Registra un nuevo usuario en el sistema
     /// </summary>
-    /// <param name="request">Datos de registro del usuario</param>
-    /// <returns>Información del usuario creado</returns>
     [AllowAnonymous]
     [HttpPost("register")]
-    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> Register([FromBody] RegisterRequest request)
     {
@@ -55,7 +57,7 @@ public class AccountController : ControllerBase
             return BadRequest(new { errors });
         }
 
-        // Actualizar propiedades adicionales si se proporcionaron
+        // Actualizar propiedades adicionales
         if (!string.IsNullOrEmpty(request.FirstName) || !string.IsNullOrEmpty(request.LastName))
         {
             var user = await _userManager.FindByIdAsync(userId);
@@ -74,18 +76,16 @@ public class AccountController : ControllerBase
             userId,
             userName = request.UserName,
             email = request.Email,
-            message = "Usuario registrado exitosamente"
+            message = "Usuario registrado exitosamente. Ahora puede iniciar sesión."
         });
     }
 
     /// <summary>
-    /// Inicia sesión de un usuario
+    /// Inicia sesión y retorna tokens JWT
     /// </summary>
-    /// <param name="request">Credenciales de inicio de sesión</param>
-    /// <returns>Información del usuario autenticado</returns>
     [AllowAnonymous]
     [HttpPost("login")]
-    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(LoginResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<IActionResult> Login([FromBody] LoginRequest request)
     {
@@ -101,39 +101,143 @@ public class AccountController : ControllerBase
             return Unauthorized(new { message = "Credenciales inválidas" });
         }
 
-        var result = await _signInManager.PasswordSignInAsync(
-            user,
-            request.Password,
-            isPersistent: false,
-            lockoutOnFailure: false);
+        var isPasswordValid = await _userManager.CheckPasswordAsync(user, request.Password);
 
-        if (!result.Succeeded)
+        if (!isPasswordValid)
         {
             return Unauthorized(new { message = "Credenciales inválidas" });
         }
 
-        _logger.LogInformation("Usuario {Email} inició sesión", request.Email);
+        // Obtener roles del usuario
+        var roles = await _userManager.GetRolesAsync(user);
 
-        return Ok(new UserResponse
+        // Generar tokens
+        var accessToken = _jwtTokenService.GenerateAccessToken(
+            user.Id,
+            user.UserName!,
+            user.Email!,
+            roles);
+
+        var refreshToken = _jwtTokenService.GenerateRefreshToken();
+
+        // Guardar refresh token en la base de datos
+        user.RefreshToken = refreshToken;
+        user.RefreshTokenExpiryTime = DateTime.UtcNow.AddDays(_jwtSettings.RefreshTokenExpirationInDays);
+        await _userManager.UpdateAsync(user);
+
+        _logger.LogInformation("Usuario {Email} inició sesión exitosamente", request.Email);
+
+        return Ok(new LoginResponse
         {
-            UserId = user.Id,
-            UserName = user.UserName!,
-            Email = user.Email!,
-            FirstName = user.FirstName,
-            LastName = user.LastName
+            AccessToken = accessToken,
+            RefreshToken = refreshToken,
+            ExpiresIn = _jwtSettings.ExpirationInMinutes * 60, // en segundos
+            User = new UserResponse
+            {
+                UserId = user.Id,
+                UserName = user.UserName!,
+                Email = user.Email!,
+                FirstName = user.FirstName,
+                LastName = user.LastName
+            }
         });
     }
 
     /// <summary>
-    /// Cierra la sesión del usuario actual
+    /// Renueva el access token usando el refresh token
+    /// </summary>
+    [AllowAnonymous]
+    [HttpPost("refresh")]
+    [ProducesResponseType(typeof(LoginResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> RefreshToken([FromBody] RefreshTokenRequest request)
+    {
+        if (!ModelState.IsValid)
+        {
+            return BadRequest(ModelState);
+        }
+
+        var principal = _jwtTokenService.GetPrincipalFromExpiredToken(request.AccessToken);
+
+        if (principal == null)
+        {
+            return Unauthorized(new { message = "Token inválido" });
+        }
+
+        var userId = principal.FindFirstValue(ClaimTypes.NameIdentifier);
+
+        if (string.IsNullOrEmpty(userId))
+        {
+            return Unauthorized(new { message = "Token inválido" });
+        }
+
+        var user = await _userManager.FindByIdAsync(userId);
+
+        if (user == null ||
+            user.RefreshToken != request.RefreshToken ||
+            user.RefreshTokenExpiryTime <= DateTime.UtcNow)
+        {
+            return Unauthorized(new { message = "Refresh token inválido o expirado" });
+        }
+
+        // Generar nuevos tokens
+        var roles = await _userManager.GetRolesAsync(user);
+        var newAccessToken = _jwtTokenService.GenerateAccessToken(
+            user.Id,
+            user.UserName!,
+            user.Email!,
+            roles);
+
+        var newRefreshToken = _jwtTokenService.GenerateRefreshToken();
+
+        user.RefreshToken = newRefreshToken;
+        user.RefreshTokenExpiryTime = DateTime.UtcNow.AddDays(_jwtSettings.RefreshTokenExpirationInDays);
+        await _userManager.UpdateAsync(user);
+
+        _logger.LogInformation("Token renovado para usuario {UserId}", userId);
+
+        return Ok(new LoginResponse
+        {
+            AccessToken = newAccessToken,
+            RefreshToken = newRefreshToken,
+            ExpiresIn = _jwtSettings.ExpirationInMinutes * 60,
+            User = new UserResponse
+            {
+                UserId = user.Id,
+                UserName = user.UserName!,
+                Email = user.Email!,
+                FirstName = user.FirstName,
+                LastName = user.LastName
+            }
+        });
+    }
+
+    /// <summary>
+    /// Revoca el refresh token del usuario (logout)
     /// </summary>
     [Authorize]
     [HttpPost("logout")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<IActionResult> Logout()
     {
-        await _signInManager.SignOutAsync();
-        _logger.LogInformation("Usuario cerró sesión");
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+
+        if (string.IsNullOrEmpty(userId))
+        {
+            return Unauthorized();
+        }
+
+        var user = await _userManager.FindByIdAsync(userId);
+
+        if (user != null)
+        {
+            user.RefreshToken = null;
+            user.RefreshTokenExpiryTime = null;
+            await _userManager.UpdateAsync(user);
+        }
+
+        _logger.LogInformation("Usuario {UserId} cerró sesión", userId);
+
         return Ok(new { message = "Sesión cerrada exitosamente" });
     }
 
@@ -142,7 +246,7 @@ public class AccountController : ControllerBase
     /// </summary>
     [Authorize]
     [HttpGet("me")]
-    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(UserResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<IActionResult> GetCurrentUser()
     {
@@ -192,8 +296,6 @@ public class AccountController : ControllerBase
         {
             return BadRequest(new { message = "No se pudo eliminar la cuenta" });
         }
-
-        await _signInManager.SignOutAsync();
 
         return Ok(new { message = "Cuenta eliminada exitosamente" });
     }
