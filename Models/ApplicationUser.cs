@@ -13,7 +13,14 @@ public class ApplicationUser : IdentityUser
     public string? LastName { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
-    // 👇 NUEVO: Para almacenar refresh tokens
+    // Campos para refresh tokens
     public string? RefreshToken { get; set; }
     public DateTime? RefreshTokenExpiryTime { get; set; }
+
+    // Campos adicionales personalizados
+    public string? Department { get; set; }
+    public string? EmployeeId { get; set; }
+    public string? ProfilePictureUrl { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime? LastLoginDate { get; set; }
 }
