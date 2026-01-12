@@ -118,6 +118,7 @@ namespace API8
             // 4. Registrar servicios personalizados
             builder.Services.AddScoped<IIdentityService, IdentityService>();
             builder.Services.AddScoped<IJwtTokenService, JwtTokenService>();
+            builder.Services.AddScoped<IEmailService, EmailService>();
 
             // 5. Agregar Controllers
             builder.Services.AddControllers();
